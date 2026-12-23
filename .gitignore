@@ -1,0 +1,13 @@
+# Build artifacts
+build/
+app/.build/
+app/.swiftpm/
+daemon/wd19tb-powerbutton
+daemon/test_config_fsm
+
+# macOS & Xcode metadata
+.DS_Store
+*.xcuserstate
+*.xcuserdata/
+DerivedData/
+*.log

@@ -1,6 +1,6 @@
 # Architecture & Hardware Protocol Reference
 
-This document records the reverse-engineered hardware interfaces, macOS IOKit paths, and IPC contracts used by **Dell WD19TB Control Center**.
+This document records the hardware interfaces, macOS IOKit paths, and IPC contracts used by **Dell WD19TB Control Center**. For the complete reverse-engineering story, PIC32MX EC firmware disassembly details, ruled-out dead ends, and macOS 27 / Apple Silicon pitfalls we solved, see [REVERSE_ENGINEERING.md](REVERSE_ENGINEERING.md).
 
 ---
 

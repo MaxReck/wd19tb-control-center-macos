@@ -53,7 +53,7 @@ flowchart LR
     SVC --> UI
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full register map, EC HID-I2C protocol, IPC NDJSON spec, and Apple Silicon DDC/CI packet details.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the register map, EC HID-I2C protocol, IPC NDJSON spec, and Apple Silicon DDC/CI packet details, and [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for the full firmware disassembly notes, dead ends ruled out, and macOS 27 / Apple Silicon quirks solved during development.
 
 ---
 
@@ -162,7 +162,8 @@ sudo ./daemon/wd19tb-powerbutton --action smart   # smart | sleep | lock | displ
 │   ├── Sources/WD19TBControlCenter/  # Native SwiftUI Menu Bar popover + 6-tab Control Center UI
 │   └── Tests/WD19TBKitTests/     # Swift unit tests & non-destructive live hardware probe
 ├── scripts/build-app.sh          # Release build, CoreGraphics .icns generator, .app bundler & signing
-└── docs/ARCHITECTURE.md          # Hardware registers, EC protocol & IPC technical reference
+├── docs/ARCHITECTURE.md          # Hardware registers, EC protocol & IPC technical reference
+└── docs/REVERSE_ENGINEERING.md   # Firmware disassembly notes, dead ends & macOS Silicon quirks
 ```
 
 ---

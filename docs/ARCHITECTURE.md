@@ -24,7 +24,7 @@ when the caller runs as `root` (or holds `com.apple.USBCEntitlement`). Register 
 uint64_t in[5] = { chip_addr, reg, max_len, (uint64_t)vm_buf, 0ULL };
 ```
 
-The daemon **never** calls any write selector.
+The daemon **never** calls any write selector, **never** opens internal Mac `AppleHPMIECS` nodes (`Route String == 0` or absent), closes all `AppleHPMUserClient` handles synchronously on `kIOMessageSystemWillSleep` (before `IOAllowPowerChange`) and on `kIOMessageServiceIsTerminated`/`kIOMessageServiceIsSuspended`, and skips DarkWakes until a full video wake + 5-second Thunderbolt settle period.
 
 ### Registers Read by `wd19tb-powerbutton`
 
@@ -36,7 +36,7 @@ The daemon **never** calls any write selector.
 | `0x34` | `Active Contract PDO` | Currently negotiated voltage, current, and wattage |
 | `0x3f` | `Power Status` | Raw port power status flags |
 | `0x58` | `DP Status` | DisplayPort Alt-Mode configuration and HPD state |
-| `0x75` | `TX Alert` | **Power button state** (`0x80000002` pressed, `0x80000003` released) — polled every 20 ms |
+| `0x75` | `TX Alert` | **Power button state** (`0x80000002` pressed, `0x80000003` released) — polled every 50 ms on the host port (`Addr=1`) only; other registers refresh every 5 s when a GUI client is connected |
 | `0x77` | `Dock Identity` | Dell VID `0x413c` (`3c 41`), WD19TB PID `0xb070` (`70 b0`), ASCII `91DW`, max wattage |
 
 ---
@@ -87,7 +87,7 @@ Disassembly of EC firmware `01.01.00.16` confirmed that EC read commands are str
 
 ## 5. Daemon ↔ GUI IPC Protocol (`/var/run/wd19tb-powerbutton.sock`)
 
-Newline-delimited JSON (NDJSON) over an `AF_UNIX` `SOCK_STREAM` socket (mode `0666`, max 8 concurrent clients, non-blocking `poll()` integrated into the daemon's 20 ms tick):
+Newline-delimited JSON (NDJSON) over an `AF_UNIX` `SOCK_STREAM` socket (mode `0666`, max 8 concurrent clients, non-blocking `poll()` integrated into the daemon's 50 ms tick with a non-blocking self-pipe wakeup):
 
 ### Daemon → Client Events
 - `{"type":"snapshot", ...}` — Full daemon state (PID, uptime, dock connected, button pressed, test mode, caffeine active, displays awake, decoded TPS65988 `ports[]`, last 64 `recent_events[]`).

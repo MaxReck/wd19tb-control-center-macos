@@ -16,6 +16,7 @@ typedef struct {
 
 typedef struct {
     int listen_fd;
+    int wake_fd;
     char socket_path[256];
     WdIpcClient clients[WD_IPC_MAX_CLIENTS];
 } WdIpcServer;
@@ -23,6 +24,7 @@ typedef struct {
 typedef void (*WdIpcCmdCallback)(WdIpcServer *srv, int client_idx, const char *line, void *ctx);
 
 bool wd_ipc_init(WdIpcServer *srv, const char *socket_path);
+void wd_ipc_set_wake_fd(WdIpcServer *srv, int wake_fd);
 void wd_ipc_close(WdIpcServer *srv);
 
 /* Polls listen + client sockets up to timeout_ms; returns true if any client connected/sent data */

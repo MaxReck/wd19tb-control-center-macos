@@ -9,6 +9,10 @@
  * Hardware Safety:
  *   100% READ-ONLY against AppleHPMIECS (only calls HPM_SEL_IECS_READ).
  *   Never writes to any dock PD or EC register.
+ *   Never opens built-in Mac AppleHPMIECS controllers (requires Route String > 0).
+ *   Closes all AppleHPMUserClient handles synchronously on kIOMessageSystemWillSleep
+ *   (before IOAllowPowerChange) and on kIOMessageServiceIsTerminated/Suspended,
+ *   and skips DarkWakes until a full video wake + Thunderbolt settle period.
  *
  * Privilege Boundary:
  *   Runs as root solely because AppleHPMUserClient requires root under SIP.
@@ -18,19 +22,23 @@
  */
 
 #include "wd19tb_config.h"
+#include "wd19tb_hpm_policy.h"
 #include "wd19tb_ipc.h"
 
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
@@ -59,12 +67,12 @@ extern char **environ;
 #define REG_TX_ALERT           0x75
 #define REG_DOCK_IDENTITY      0x77
 
-#define ADO_POWER_BTN_PRESS    0x80000002u
-#define ADO_POWER_BTN_RELEASE  0x80000003u
+#define ADO_POWER_BTN_PRESS    WD_ADO_POWER_BTN_PRESS
+#define ADO_POWER_BTN_RELEASE  WD_ADO_POWER_BTN_RELEASE
 
-#define POLL_INTERVAL_MS       20
-#define RECONNECT_INTERVAL_MS  1500
-#define TELEMETRY_INTERVAL_MS  2000
+#define POLL_INTERVAL_MS       50
+#define IDLE_POLL_INTERVAL_MS  250
+#define TELEMETRY_INTERVAL_MS  5000
 #define MAX_PORTS              8
 #define MAX_PDOS               7
 #define MAX_EVENTS             64
@@ -100,12 +108,22 @@ typedef struct {
 } TpsTelemetry;
 
 typedef struct {
+    io_service_t service;
     io_connect_t conn;
+    io_object_t interest_notifier;
+    uint64_t route_string;
+} HpmConnection;
+
+typedef struct {
+    int conn_idx;
     uint64_t chip_addr;
     uint64_t route_string;
     uint16_t pid;
     uint32_t prev_ado;
     bool initialized;
+    bool poll_button;
+    int short_read_streak;
+    uint64_t noise_count;
     WdGestureFSM fsm;
     TpsTelemetry telem;
 } DockPort;
@@ -123,8 +141,33 @@ typedef struct {
     bool has_cli_override;
     time_t config_mtime;
     int64_t start_ms;
+
+    /* Guarded by hpm_lock */
+    pthread_mutex_t hpm_lock;
+    WdPowerGate power_gate;
+    uint64_t hpm_generation;
+    HpmConnection hpm_conns[MAX_PORTS];
+    int hpm_conn_count;
     DockPort ports[MAX_PORTS];
     int port_count;
+    bool disconnect_notify_pending;
+    char disconnect_reason[96];
+    vm_address_t read_buf;
+    vm_size_t read_buf_size;
+
+    /* Dedicated IOKit notification thread (power + match + interest) */
+    pthread_t iokit_thread;
+    bool iokit_thread_started;
+    pthread_mutex_t io_ready_lock;
+    pthread_cond_t io_ready_cond;
+    bool io_thread_ready;
+    CFRunLoopRef iokit_runloop;
+    io_connect_t root_power_port;
+    IONotificationPortRef power_notify_port;
+    io_object_t power_notifier;
+    IONotificationPortRef io_notify_port;
+    io_iterator_t match_iter;
+
     bool cli_test_mode;
     bool caffeine_active;
     IOPMAssertionID caffeine_id;
@@ -135,10 +178,62 @@ typedef struct {
     pid_t async_pids[MAX_ASYNC_PIDS];
 } DaemonState;
 
+typedef uint32_t (*IOPMConnectionGetSystemCapabilities_t)(void);
+
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_reload_flag = 0;
-static vm_address_t g_read_buf = 0;
+static int g_wake_pipe[2] = { -1, -1 };
+static IOPMConnectionGetSystemCapabilities_t g_get_iopm_caps = NULL;
 static char g_self_path[PATH_MAX] = "/usr/local/bin/wd19tb-powerbutton";
+
+static void signal_wake_main(void) {
+    int fd = g_wake_pipe[1];
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t r = write(fd, &b, 1);
+        (void)r;
+    }
+}
+
+static bool init_wake_pipe(void) {
+    if (pipe(g_wake_pipe) != 0) {
+        g_wake_pipe[0] = -1;
+        g_wake_pipe[1] = -1;
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(g_wake_pipe[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(g_wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        (void)fcntl(g_wake_pipe[i], F_SETFD, FD_CLOEXEC);
+    }
+    return true;
+}
+
+static void close_wake_pipe(void) {
+    for (int i = 0; i < 2; i++) {
+        if (g_wake_pipe[i] >= 0) {
+            close(g_wake_pipe[i]);
+            g_wake_pipe[i] = -1;
+        }
+    }
+}
+
+static void resolve_iopm_caps(void) {
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (iokit) {
+        g_get_iopm_caps = (IOPMConnectionGetSystemCapabilities_t)dlsym(iokit, "IOPMConnectionGetSystemCapabilities");
+    }
+}
+
+static bool iopm_has_video_capability(uint32_t *out_caps) {
+    if (!g_get_iopm_caps) {
+        if (out_caps) *out_caps = 0;
+        return true;
+    }
+    uint32_t caps = g_get_iopm_caps();
+    if (out_caps) *out_caps = caps;
+    return (caps & 0x2u) != 0;
+}
 
 static void on_signal(int sig) {
     if (sig == SIGHUP) {
@@ -146,6 +241,7 @@ static void on_signal(int sig) {
     } else {
         g_running = 0;
     }
+    signal_wake_main();
 }
 
 static int64_t now_ms(void) {
@@ -186,19 +282,30 @@ static void record_event(DaemonState *st, const char *kind, const char *detail, 
     if (st->event_count < MAX_EVENTS) st->event_count++;
 }
 
-static kern_return_t iecs_read(io_connect_t conn, uint64_t chip_addr, uint8_t reg,
-                               uint8_t *out_buf, size_t max_len, uint64_t *out_read_len) {
-    if (!g_read_buf) {
-        kern_return_t vr = vm_allocate(mach_task_self(), &g_read_buf, 64, VM_FLAGS_ANYWHERE);
-        if (vr != KERN_SUCCESS) return vr;
-    }
+/* Caller MUST hold st->hpm_lock. */
+static kern_return_t iecs_read_raw_locked(DaemonState *st, io_connect_t conn, uint64_t chip_addr,
+                                          uint8_t reg, uint8_t *out_buf, size_t max_len,
+                                          uint64_t *out_read_len) {
+    if (out_read_len) *out_read_len = 0;
+    if (!out_buf || max_len == 0) return kIOReturnBadArgument;
     if (max_len > 64) max_len = 64;
+    memset(out_buf, 0, max_len);
+
+    if (!st->read_buf) {
+        vm_size_t alloc_sz = vm_page_size;
+        if (alloc_sz < 4096) alloc_sz = 4096;
+        kern_return_t vr = vm_allocate(mach_task_self(), &st->read_buf, alloc_sz, VM_FLAGS_ANYWHERE);
+        if (vr != KERN_SUCCESS) return vr;
+        st->read_buf_size = alloc_sz;
+    }
+
+    memset((void *)st->read_buf, 0, max_len);
 
     uint64_t in[5] = {
         chip_addr,
         (uint64_t)reg,
         (uint64_t)max_len,
-        (uint64_t)g_read_buf,
+        (uint64_t)st->read_buf,
         0ULL,
     };
     uint64_t out[1] = {0};
@@ -206,9 +313,33 @@ static kern_return_t iecs_read(io_connect_t conn, uint64_t chip_addr, uint8_t re
 
     kern_return_t kr = IOConnectCallScalarMethod(conn, HPM_SEL_IECS_READ, in, 5, out, &out_cnt);
     if (kr == KERN_SUCCESS) {
-        if (out_read_len) *out_read_len = (uint32_t)out[0];
-        memcpy(out_buf, (const void *)g_read_buf, max_len);
+        uint64_t rlen = (uint32_t)out[0];
+        if (rlen > max_len) rlen = max_len;
+        if (out_read_len) *out_read_len = rlen;
+        if (rlen > 0) {
+            memcpy(out_buf, (const void *)st->read_buf, (size_t)rlen);
+        }
     }
+    return kr;
+}
+
+/* Acquires hpm_lock for a single IECS read so sleep/termination can preempt immediately between reads. */
+static kern_return_t iecs_read_conn_safe(DaemonState *st, uint64_t expected_gen, int conn_idx,
+                                         uint64_t chip_addr, uint8_t reg, uint8_t *out_buf,
+                                         size_t max_len, uint64_t *out_read_len) {
+    if (out_read_len) *out_read_len = 0;
+    pthread_mutex_lock(&st->hpm_lock);
+    if (!g_running ||
+        st->power_gate.sleeping ||
+        st->hpm_generation != expected_gen ||
+        conn_idx < 0 || conn_idx >= st->hpm_conn_count ||
+        st->hpm_conns[conn_idx].conn == IO_OBJECT_NULL) {
+        pthread_mutex_unlock(&st->hpm_lock);
+        return kIOReturnNotOpen;
+    }
+    io_connect_t conn = st->hpm_conns[conn_idx].conn;
+    kern_return_t kr = iecs_read_raw_locked(st, conn, chip_addr, reg, out_buf, max_len, out_read_len);
+    pthread_mutex_unlock(&st->hpm_lock);
     return kr;
 }
 
@@ -222,15 +353,28 @@ static void decode_fixed_pdo(uint32_t raw, DecodedPDO *out) {
     }
 }
 
-static void poll_port_telemetry(DockPort *p) {
+static void poll_port_telemetry(DaemonState *st, int port_idx) {
+    uint64_t gen = 0;
+    int conn_idx = -1;
+    uint64_t chip_addr = 0;
+
+    pthread_mutex_lock(&st->hpm_lock);
+    if (!g_running || st->power_gate.sleeping || port_idx < 0 || port_idx >= st->port_count) {
+        pthread_mutex_unlock(&st->hpm_lock);
+        return;
+    }
+    gen = st->hpm_generation;
+    conn_idx = st->ports[port_idx].conn_idx;
+    chip_addr = st->ports[port_idx].chip_addr;
+    pthread_mutex_unlock(&st->hpm_lock);
+
     TpsTelemetry t;
     memset(&t, 0, sizeof(t));
     uint8_t buf[64];
     uint64_t rlen = 0;
 
     /* Reg 0x1a: Status */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_STATUS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 4) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_STATUS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 4) {
         uint32_t s = 0;
         memcpy(&s, buf, 4);
         t.status_lo = s;
@@ -241,11 +385,12 @@ static void poll_port_telemetry(DockPort *p) {
         t.data_role = (uint8_t)((s >> 6) & 1u);
         t.vbus_status = (uint8_t)((s >> 20) & 3u);
         t.valid = true;
+    } else if (!g_running) {
+        return;
     }
 
     /* Reg 0x2f: Chip & PD FW version ASCII string */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_VERSION_STR, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen > 0) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_VERSION_STR, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen > 0) {
         size_t n = 0;
         for (size_t i = 0; i < rlen && i < sizeof(t.chip_fw) - 1; i++) {
             if (buf[i] == 0) break;
@@ -257,8 +402,7 @@ static void poll_port_telemetry(DockPort *p) {
     }
 
     /* Reg 0x32: TX Source Capabilities */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_TX_SOURCE_CAPS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 12) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_TX_SOURCE_CAPS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 12) {
         uint8_t count = buf[0];
         if (count > MAX_PDOS) count = MAX_PDOS;
         t.num_pdos = 0;
@@ -272,22 +416,19 @@ static void poll_port_telemetry(DockPort *p) {
     }
 
     /* Reg 0x34: Active Contract PDO */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_ACTIVE_CONTRACT, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 4) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_ACTIVE_CONTRACT, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 4) {
         uint32_t raw = 0;
         memcpy(&raw, buf, 4);
         decode_fixed_pdo(raw, &t.active_pdo);
     }
 
     /* Reg 0x3f: Power Status */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_POWER_STATUS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 2) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_POWER_STATUS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 2) {
         t.power_status = (uint16_t)(buf[0] | (buf[1] << 8));
     }
 
     /* Reg 0x58: DisplayPort Status */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_DP_STATUS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 16) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_DP_STATUS, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 16) {
         t.dp_configured = (buf[0] & 0x01u) != 0 && ((buf[0] & 0x02u) != 0 || buf[1] != 0 || buf[5] != 0);
         t.dp_hpd_high = (buf[13] & 0x01u) != 0 || (buf[9] != 0);
         size_t pos = 0;
@@ -297,14 +438,17 @@ static void poll_port_telemetry(DockPort *p) {
     }
 
     /* Reg 0x77: Dell Dock Identity */
-    memset(buf, 0, sizeof(buf));
-    if (iecs_read(p->conn, p->chip_addr, REG_DOCK_IDENTITY, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 24) {
+    if (iecs_read_conn_safe(st, gen, conn_idx, chip_addr, REG_DOCK_IDENTITY, buf, sizeof(buf), &rlen) == KERN_SUCCESS && rlen >= 24) {
         t.dock_vid = (uint16_t)(buf[0] | (buf[1] << 8));
         t.dock_pid = (uint16_t)(buf[2] | (buf[3] << 8));
         t.dock_max_watts = (uint16_t)((buf[22] << 8) | buf[23]);
     }
 
-    p->telem = t;
+    pthread_mutex_lock(&st->hpm_lock);
+    if (st->hpm_generation == gen && port_idx >= 0 && port_idx < st->port_count && t.valid) {
+        st->ports[port_idx].telem = t;
+    }
+    pthread_mutex_unlock(&st->hpm_lock);
 }
 
 /* ---- Process spawning & strict privilege dropping ---- */
@@ -515,24 +659,17 @@ static void run_shell_console_user(DaemonState *st, const char *cmd) {
     spawn_cmd_async(st, argv);
 }
 
-static bool displays_are_awake(bool verbose_log) {
-    typedef uint32_t (*IOPMConnectionGetSystemCapabilities_t)(void);
-    static IOPMConnectionGetSystemCapabilities_t get_caps = NULL;
-    static bool resolved = false;
-    if (!resolved) {
-        void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-        if (iokit) {
-            get_caps = (IOPMConnectionGetSystemCapabilities_t)dlsym(iokit, "IOPMConnectionGetSystemCapabilities");
-        }
-        resolved = true;
-    }
+/* Zero-fork fast display capability check for periodic IPC snapshots. */
+static bool displays_are_awake_fast(void) {
+    return iopm_has_video_capability(NULL);
+}
+
+/* Accurate display sleep check invoked only when a physical short button press fires. */
+static bool displays_are_awake_accurate(bool verbose_log) {
     uint32_t caps = 0;
-    if (get_caps) {
-        caps = get_caps();
-        if ((caps & 0x2u) == 0) {
-            if (verbose_log) log_msg("Display state: ASLEEP (IOPM caps=0x%x)", caps);
-            return false;
-        }
+    if (!iopm_has_video_capability(&caps)) {
+        if (verbose_log) log_msg("Display state: ASLEEP (IOPM caps=0x%x)", caps);
+        return false;
     }
 
     uid_t uid = 0;
@@ -645,14 +782,40 @@ static void execute_action(DaemonState *st, WdAction action, const char *shortcu
 
 /* ---- Snapshot JSON Serialization ---- */
 
+static void poll_all_ports_telemetry(DaemonState *st) {
+    int n = 0;
+    pthread_mutex_lock(&st->hpm_lock);
+    if (!g_running || st->power_gate.sleeping || st->power_gate.awaiting_video_wake) {
+        pthread_mutex_unlock(&st->hpm_lock);
+        return;
+    }
+    n = st->port_count;
+    pthread_mutex_unlock(&st->hpm_lock);
+
+    for (int i = 0; i < n; i++) {
+        poll_port_telemetry(st, i);
+    }
+}
+
 static size_t build_snapshot_json(DaemonState *st, char *out, size_t out_sz) {
+    DockPort ports_copy[MAX_PORTS];
+    int port_count = 0;
+
+    pthread_mutex_lock(&st->hpm_lock);
+    port_count = st->port_count;
+    if (port_count > MAX_PORTS) port_count = MAX_PORTS;
+    if (port_count > 0) {
+        memcpy(ports_copy, st->ports, (size_t)port_count * sizeof(DockPort));
+    }
+    pthread_mutex_unlock(&st->hpm_lock);
+
     bool any_pressed = false;
-    for (int i = 0; i < st->port_count; i++) {
-        if (st->ports[i].fsm.pressed) any_pressed = true;
+    for (int i = 0; i < port_count; i++) {
+        if (ports_copy[i].fsm.pressed) any_pressed = true;
     }
     bool test_mode = st->cli_test_mode || wd_ipc_any_test_mode(&st->ipc);
     int64_t uptime_s = (now_ms() - st->start_ms) / 1000LL;
-    bool awake = displays_are_awake(false);
+    bool awake = displays_are_awake_fast();
 
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, out_sz - pos,
@@ -660,15 +823,15 @@ static size_t build_snapshot_json(DaemonState *st, char *out, size_t out_sz) {
         "\"dock_connected\":%s,\"button_pressed\":%s,\"test_mode\":%s,"
         "\"caffeine_active\":%s,\"displays_awake\":%s,\"config_enabled\":%s,\"ports\":[",
         wall_ts(), (int)getpid(), (long long)uptime_s,
-        st->port_count > 0 ? "true" : "false",
+        port_count > 0 ? "true" : "false",
         any_pressed ? "true" : "false",
         test_mode ? "true" : "false",
         st->caffeine_active ? "true" : "false",
         awake ? "true" : "false",
         st->cfg.enabled ? "true" : "false");
 
-    for (int i = 0; i < st->port_count && pos + 512 < out_sz; i++) {
-        DockPort *p = &st->ports[i];
+    for (int i = 0; i < port_count && pos + 512 < out_sz; i++) {
+        DockPort *p = &ports_copy[i];
         TpsTelemetry *t = &p->telem;
         char fw_esc[128];
         wd_json_escape(t->chip_fw, fw_esc, sizeof(fw_esc));
@@ -761,9 +924,7 @@ static void reload_config_if_needed(DaemonState *st, bool force) {
 static void on_ipc_connect(WdIpcServer *srv, int client_idx, void *ctx) {
     (void)srv;
     DaemonState *st = (DaemonState *)ctx;
-    for (int i = 0; i < st->port_count; i++) {
-        poll_port_telemetry(&st->ports[i]);
-    }
+    poll_all_ports_telemetry(st);
     send_snapshot_to(st, client_idx);
 }
 
@@ -776,9 +937,7 @@ static void on_ipc_disconnect(WdIpcServer *srv, void *ctx) {
 static void on_ipc_cmd(WdIpcServer *srv, int client_idx, const char *line, void *ctx) {
     DaemonState *st = (DaemonState *)ctx;
     if (strstr(line, "\"cmd\":\"snapshot\"") || strstr(line, "\"cmd\": \"snapshot\"")) {
-        for (int i = 0; i < st->port_count; i++) {
-            poll_port_telemetry(&st->ports[i]);
-        }
+        poll_all_ports_telemetry(st);
         send_snapshot_to(st, client_idx);
     } else if (strstr(line, "\"cmd\":\"reload\"") || strstr(line, "\"cmd\": \"reload\"")) {
         reload_config_if_needed(st, true);
@@ -813,22 +972,275 @@ static void on_ipc_cmd(WdIpcServer *srv, int client_idx, const char *line, void 
     }
 }
 
-/* ---- Dock Discovery ---- */
+/* ---- IOKit Lifecycle (Sleep/Wake, Termination, Matching) & Dock Discovery ---- */
 
-static void close_ports(DockPort *ports, int *count) {
-    for (int i = 0; i < *count; i++) {
-        bool shared = false;
-        for (int j = 0; j < i; j++) {
-            if (ports[j].conn == ports[i].conn) {
-                shared = true;
-                break;
-            }
-        }
-        if (!shared && ports[i].conn) {
-            IOServiceClose(ports[i].conn);
+static bool read_u64_property(io_registry_entry_t entry, CFStringRef key, uint64_t *out_val) {
+    if (out_val) *out_val = 0;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!prop) return false;
+    bool ok = false;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int64_t tmp = 0;
+        if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &tmp)) {
+            if (out_val) *out_val = (uint64_t)tmp;
+            ok = true;
         }
     }
-    *count = 0;
+    CFRelease(prop);
+    return ok;
+}
+
+/* Caller MUST hold st->hpm_lock. */
+static void close_all_hpm_locked(DaemonState *st) {
+    st->hpm_generation++;
+    for (int i = 0; i < st->hpm_conn_count; i++) {
+        if (st->hpm_conns[i].interest_notifier != IO_OBJECT_NULL) {
+            IOObjectRelease(st->hpm_conns[i].interest_notifier);
+            st->hpm_conns[i].interest_notifier = IO_OBJECT_NULL;
+        }
+        if (st->hpm_conns[i].conn != IO_OBJECT_NULL) {
+            IOServiceClose(st->hpm_conns[i].conn);
+            st->hpm_conns[i].conn = IO_OBJECT_NULL;
+        }
+        if (st->hpm_conns[i].service != IO_OBJECT_NULL) {
+            IOObjectRelease(st->hpm_conns[i].service);
+            st->hpm_conns[i].service = IO_OBJECT_NULL;
+        }
+    }
+    st->hpm_conn_count = 0;
+    st->port_count = 0;
+}
+
+/* Caller MUST hold st->hpm_lock. Closes a non-Dell temporary HPM connection at the tail. */
+static void remove_last_hpm_conn_locked(DaemonState *st, int idx) {
+    if (idx < 0 || idx >= st->hpm_conn_count) return;
+    if (st->hpm_conns[idx].interest_notifier != IO_OBJECT_NULL) {
+        IOObjectRelease(st->hpm_conns[idx].interest_notifier);
+        st->hpm_conns[idx].interest_notifier = IO_OBJECT_NULL;
+    }
+    if (st->hpm_conns[idx].conn != IO_OBJECT_NULL) {
+        IOServiceClose(st->hpm_conns[idx].conn);
+        st->hpm_conns[idx].conn = IO_OBJECT_NULL;
+    }
+    if (st->hpm_conns[idx].service != IO_OBJECT_NULL) {
+        IOObjectRelease(st->hpm_conns[idx].service);
+        st->hpm_conns[idx].service = IO_OBJECT_NULL;
+    }
+    if (idx == st->hpm_conn_count - 1) {
+        st->hpm_conn_count--;
+    }
+}
+
+static void on_service_interest(void *refcon, io_service_t service,
+                                uint32_t messageType, void *messageArgument) {
+    (void)messageArgument;
+    DaemonState *st = (DaemonState *)refcon;
+    if (messageType != kIOMessageServiceIsTerminated &&
+        messageType != kIOMessageServiceIsRequestingClose &&
+        messageType != kIOMessageServiceIsSuspended &&
+        messageType != kIOMessageServiceWasClosed) {
+        return;
+    }
+
+    const char *reason = "service terminated";
+    if (messageType == kIOMessageServiceIsSuspended) reason = "service suspended";
+    else if (messageType == kIOMessageServiceIsRequestingClose) reason = "service requesting close";
+    else if (messageType == kIOMessageServiceWasClosed) reason = "service closed";
+
+    bool matched_open = false;
+    pthread_mutex_lock(&st->hpm_lock);
+    for (int i = 0; i < st->hpm_conn_count; i++) {
+        if (st->hpm_conns[i].service == service) {
+            matched_open = true;
+            break;
+        }
+    }
+    if (matched_open) {
+        bool had_ports = (st->port_count > 0);
+        close_all_hpm_locked(st);
+        if (had_ports) {
+            st->disconnect_notify_pending = true;
+            snprintf(st->disconnect_reason, sizeof(st->disconnect_reason),
+                     "Dell WD19TB dock disconnected (%s)", reason);
+        }
+    }
+    pthread_mutex_unlock(&st->hpm_lock);
+
+    if (matched_open) {
+        log_msg("IOKit HPM %s — closed AppleHPMUserClient immediately", reason);
+        signal_wake_main();
+    }
+}
+
+static void on_power_event(void *refcon, io_service_t service,
+                           uint32_t messageType, void *messageArgument) {
+    (void)service;
+    DaemonState *st = (DaemonState *)refcon;
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:
+        /* Never veto system sleep */
+        IOAllowPowerChange(st->root_power_port, (long)(intptr_t)messageArgument);
+        break;
+    case kIOMessageSystemWillSleep: {
+        bool had_conns = false;
+        pthread_mutex_lock(&st->hpm_lock);
+        wd_power_gate_on_will_sleep(&st->power_gate);
+        if (st->hpm_conn_count > 0 || st->port_count > 0) {
+            bool had_ports = (st->port_count > 0);
+            close_all_hpm_locked(st);
+            had_conns = true;
+            if (had_ports) {
+                st->disconnect_notify_pending = true;
+                snprintf(st->disconnect_reason, sizeof(st->disconnect_reason),
+                         "System entering sleep (HPM closed)");
+            }
+        }
+        pthread_mutex_unlock(&st->hpm_lock);
+        log_msg("Power: SystemWillSleep (%s)",
+                had_conns ? "closed AppleHPMUserClient before sleep" : "HPM already closed");
+        signal_wake_main();
+        IOAllowPowerChange(st->root_power_port, (long)(intptr_t)messageArgument);
+        break;
+    }
+    case kIOMessageSystemWillNotSleep:
+        pthread_mutex_lock(&st->hpm_lock);
+        wd_power_gate_on_will_not_sleep(&st->power_gate, now_ms());
+        pthread_mutex_unlock(&st->hpm_lock);
+        log_msg("Power: SystemWillNotSleep — scheduling HPM re-attach");
+        signal_wake_main();
+        break;
+    case kIOMessageSystemHasPoweredOn:
+        pthread_mutex_lock(&st->hpm_lock);
+        wd_power_gate_on_has_powered_on(&st->power_gate, now_ms(), g_get_iopm_caps != NULL);
+        pthread_mutex_unlock(&st->hpm_lock);
+        log_msg("Power: SystemHasPoweredOn — waiting %dms settle + video wake before HPM attach",
+                WD_WAKE_SETTLE_MS);
+        signal_wake_main();
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_hpm_matched(void *refcon, io_iterator_t iterator) {
+    DaemonState *st = (DaemonState *)refcon;
+    bool saw_dock_route = false;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(iterator)) != 0) {
+        uint64_t route = 0;
+        bool has_route = read_u64_property(svc, CFSTR("Route String"), &route);
+        if (wd_hpm_is_valid_dock_route(has_route, route)) {
+            saw_dock_route = true;
+        }
+        IOObjectRelease(svc);
+    }
+    if (saw_dock_route) {
+        pthread_mutex_lock(&st->hpm_lock);
+        if (st->port_count == 0) {
+            wd_power_gate_on_hpm_matched(&st->power_gate, now_ms());
+        }
+        pthread_mutex_unlock(&st->hpm_lock);
+        signal_wake_main();
+    }
+}
+
+static void *iokit_thread_main(void *arg) {
+    DaemonState *st = (DaemonState *)arg;
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRetain(rl);
+
+    st->iokit_runloop = rl;
+    st->root_power_port = IORegisterForSystemPower(st, &st->power_notify_port,
+                                                   on_power_event, &st->power_notifier);
+    if (st->root_power_port != IO_OBJECT_NULL && st->power_notify_port != NULL) {
+        CFRunLoopAddSource(rl, IONotificationPortGetRunLoopSource(st->power_notify_port),
+                           kCFRunLoopDefaultMode);
+    } else {
+        log_msg("WARNING: IORegisterForSystemPower failed — sleep/wake notifications unavailable");
+    }
+
+    st->io_notify_port = IONotificationPortCreate(kIOMainPortDefault);
+    if (st->io_notify_port != NULL) {
+        CFRunLoopAddSource(rl, IONotificationPortGetRunLoopSource(st->io_notify_port),
+                           kCFRunLoopDefaultMode);
+        CFMutableDictionaryRef match = IOServiceMatching("AppleHPMIECS");
+        if (match) {
+            kern_return_t kr = IOServiceAddMatchingNotification(
+                st->io_notify_port, kIOFirstMatchNotification, match,
+                on_hpm_matched, st, &st->match_iter);
+            if (kr == KERN_SUCCESS && st->match_iter != IO_OBJECT_NULL) {
+                on_hpm_matched(st, st->match_iter);
+            } else {
+                log_msg("WARNING: IOServiceAddMatchingNotification(AppleHPMIECS) failed: 0x%x", kr);
+            }
+        }
+    } else {
+        log_msg("WARNING: IONotificationPortCreate failed — IOKit termination notifications unavailable");
+    }
+
+    pthread_mutex_lock(&st->io_ready_lock);
+    st->io_thread_ready = true;
+    pthread_cond_signal(&st->io_ready_cond);
+    pthread_mutex_unlock(&st->io_ready_lock);
+
+    while (g_running) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
+    }
+
+    /* Clean teardown of all IOKit notification resources */
+    pthread_mutex_lock(&st->hpm_lock);
+    close_all_hpm_locked(st);
+    IONotificationPortRef io_port = st->io_notify_port;
+    st->io_notify_port = NULL;
+    pthread_mutex_unlock(&st->hpm_lock);
+
+    if (st->match_iter != IO_OBJECT_NULL) {
+        IOObjectRelease(st->match_iter);
+        st->match_iter = IO_OBJECT_NULL;
+    }
+    if (io_port != NULL) {
+        CFRunLoopRemoveSource(rl, IONotificationPortGetRunLoopSource(io_port), kCFRunLoopDefaultMode);
+        IONotificationPortDestroy(io_port);
+    }
+    if (st->root_power_port != IO_OBJECT_NULL) {
+        IODeregisterForSystemPower(&st->power_notifier);
+        if (st->power_notify_port != NULL) {
+            CFRunLoopRemoveSource(rl, IONotificationPortGetRunLoopSource(st->power_notify_port),
+                                  kCFRunLoopDefaultMode);
+            IONotificationPortDestroy(st->power_notify_port);
+            st->power_notify_port = NULL;
+        }
+        IOServiceClose(st->root_power_port);
+        st->root_power_port = IO_OBJECT_NULL;
+    }
+
+    return NULL;
+}
+
+static void start_iokit_thread(DaemonState *st) {
+    if (pthread_create(&st->iokit_thread, NULL, iokit_thread_main, st) != 0) {
+        log_msg("WARNING: Failed to spawn IOKit notification thread");
+        return;
+    }
+    st->iokit_thread_started = true;
+    pthread_mutex_lock(&st->io_ready_lock);
+    while (!st->io_thread_ready) {
+        pthread_cond_wait(&st->io_ready_cond, &st->io_ready_lock);
+    }
+    pthread_mutex_unlock(&st->io_ready_lock);
+}
+
+static void stop_iokit_thread(DaemonState *st) {
+    if (!st->iokit_thread_started) return;
+    if (st->iokit_runloop != NULL) {
+        CFRunLoopStop(st->iokit_runloop);
+    }
+    pthread_join(st->iokit_thread, NULL);
+    if (st->iokit_runloop != NULL) {
+        CFRelease(st->iokit_runloop);
+        st->iokit_runloop = NULL;
+    }
+    st->iokit_thread_started = false;
 }
 
 static bool is_dell_dock_reg77(const uint8_t *buf, uint64_t rlen) {
@@ -836,29 +1248,41 @@ static bool is_dell_dock_reg77(const uint8_t *buf, uint64_t rlen) {
     return (buf[0] == 0x3c && buf[1] == 0x41);
 }
 
-static int discover_dock_ports(DockPort *ports, int max_ports, bool *perm_error) {
+static int discover_dock_ports(DaemonState *st, bool *perm_error) {
     *perm_error = false;
     CFMutableDictionaryRef match = IOServiceMatching("AppleHPMIECS");
     if (!match) return 0;
 
-    io_iterator_t it = 0;
+    io_iterator_t it = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS) {
         return 0;
     }
 
-    int count = 0;
     io_service_t svc;
-    while ((svc = IOIteratorNext(it)) != 0 && count < max_ports) {
+    while ((svc = IOIteratorNext(it)) != IO_OBJECT_NULL) {
         uint64_t route = 0;
-        CFTypeRef rprop = IORegistryEntryCreateCFProperty(svc, CFSTR("Route String"), kCFAllocatorDefault, 0);
-        if (rprop && CFGetTypeID(rprop) == CFNumberGetTypeID()) {
-            CFNumberGetValue((CFNumberRef)rprop, kCFNumberSInt64Type, &route);
+        bool has_route = read_u64_property(svc, CFSTR("Route String"), &route);
+        /* Strictly skip built-in Mac ACE3/USB-C AppleHPMIECS nodes (Route String == 0 / absent) */
+        if (!wd_hpm_is_valid_dock_route(has_route, route)) {
+            IOObjectRelease(svc);
+            continue;
         }
-        if (rprop) CFRelease(rprop);
 
-        io_connect_t conn = 0;
+        pthread_mutex_lock(&st->hpm_lock);
+        if (!g_running ||
+            st->power_gate.sleeping ||
+            st->power_gate.awaiting_video_wake ||
+            st->hpm_conn_count >= MAX_PORTS ||
+            st->port_count >= MAX_PORTS) {
+            pthread_mutex_unlock(&st->hpm_lock);
+            IOObjectRelease(svc);
+            break;
+        }
+
+        io_connect_t conn = IO_OBJECT_NULL;
         kern_return_t kr = IOServiceOpen(svc, mach_task_self(), HPM_OPEN_TYPE, &conn);
         if (kr != KERN_SUCCESS) {
+            pthread_mutex_unlock(&st->hpm_lock);
             if (kr == kIOReturnNotPrivileged || kr == kIOReturnBadArgument) {
                 *perm_error = true;
             }
@@ -866,57 +1290,132 @@ static int discover_dock_ports(DockPort *ports, int max_ports, bool *perm_error)
             continue;
         }
 
+        io_object_t interest_notifier = IO_OBJECT_NULL;
+        if (st->io_notify_port != NULL) {
+            kern_return_t ikr = IOServiceAddInterestNotification(
+                st->io_notify_port, svc, kIOGeneralInterest,
+                on_service_interest, st, &interest_notifier);
+            if (ikr != KERN_SUCCESS) {
+                log_msg("WARNING: IOServiceAddInterestNotification failed for Route=0x%llx (0x%x)",
+                        (unsigned long long)route, ikr);
+            }
+        }
+
+        int conn_idx = st->hpm_conn_count++;
+        uint64_t gen = st->hpm_generation;
+        IOObjectRetain(svc);
+        st->hpm_conns[conn_idx].service = svc;
+        st->hpm_conns[conn_idx].conn = conn;
+        st->hpm_conns[conn_idx].interest_notifier = interest_notifier;
+        st->hpm_conns[conn_idx].route_string = route;
+        pthread_mutex_unlock(&st->hpm_lock);
+
         int added_for_svc = 0;
-        io_iterator_t children = 0;
+        bool aborted = false;
+        io_iterator_t children = IO_OBJECT_NULL;
         if (IORegistryEntryGetChildIterator(svc, kIOServicePlane, &children) == KERN_SUCCESS) {
             io_registry_entry_t child;
-            while ((child = IOIteratorNext(children)) != 0 && count < max_ports) {
+            while ((child = IOIteratorNext(children)) != IO_OBJECT_NULL) {
                 uint64_t addr = 0;
-                CFTypeRef aprop = IORegistryEntryCreateCFProperty(child, CFSTR("Address"), kCFAllocatorDefault, 0);
-                if (aprop && CFGetTypeID(aprop) == CFNumberGetTypeID()) {
-                    CFNumberGetValue((CFNumberRef)aprop, kCFNumberSInt64Type, &addr);
+                if (read_u64_property(child, CFSTR("Address"), &addr)) {
                     uint8_t idbuf[64] = {0};
                     uint64_t idlen = 0;
-                    if (iecs_read(conn, addr, REG_DOCK_IDENTITY, idbuf, sizeof(idbuf), &idlen) == KERN_SUCCESS &&
-                        is_dell_dock_reg77(idbuf, idlen)) {
+                    kern_return_t rkr = iecs_read_conn_safe(st, gen, conn_idx, addr,
+                                                            REG_DOCK_IDENTITY, idbuf, sizeof(idbuf), &idlen);
+                    if (rkr == kIOReturnNotOpen) {
+                        aborted = true;
+                        IOObjectRelease(child);
+                        break;
+                    }
+                    if (rkr == KERN_SUCCESS && is_dell_dock_reg77(idbuf, idlen)) {
                         uint16_t pid = (uint16_t)(idbuf[2] | (idbuf[3] << 8));
                         uint8_t abuf[64] = {0};
                         uint64_t alen = 0;
                         uint32_t cur_ado = 0;
-                        if (iecs_read(conn, addr, REG_TX_ALERT, abuf, sizeof(abuf), &alen) == KERN_SUCCESS && alen >= 4) {
+                        kern_return_t akr = iecs_read_conn_safe(st, gen, conn_idx, addr,
+                                                                REG_TX_ALERT, abuf, sizeof(abuf), &alen);
+                        if (akr == kIOReturnNotOpen) {
+                            aborted = true;
+                            IOObjectRelease(child);
+                            break;
+                        }
+                        if (akr == KERN_SUCCESS && alen >= 4) {
                             memcpy(&cur_ado, abuf, 4);
                         }
-                        memset(&ports[count], 0, sizeof(DockPort));
-                        ports[count].conn = conn;
-                        ports[count].chip_addr = addr;
-                        ports[count].route_string = route;
-                        ports[count].pid = pid;
-                        ports[count].prev_ado = cur_ado;
-                        ports[count].initialized = true;
-                        wd_fsm_init(&ports[count].fsm);
-                        poll_port_telemetry(&ports[count]);
-                        log_msg("Attached Dell dock HPM: Route=0x%llx Addr=%llu PID=0x%04x initial reg 0x75=0x%08x",
-                                route, addr, pid, cur_ado);
-                        count++;
-                        added_for_svc++;
+
+                        bool poll_btn = wd_hpm_port_should_poll_button(addr, cur_ado);
+                        int port_idx = -1;
+                        pthread_mutex_lock(&st->hpm_lock);
+                        if (st->hpm_generation == gen && st->port_count < MAX_PORTS) {
+                            port_idx = st->port_count++;
+                            DockPort *p = &st->ports[port_idx];
+                            memset(p, 0, sizeof(*p));
+                            p->conn_idx = conn_idx;
+                            p->chip_addr = addr;
+                            p->route_string = route;
+                            p->pid = pid;
+                            p->prev_ado = cur_ado;
+                            p->initialized = true;
+                            p->poll_button = poll_btn;
+                            wd_fsm_init(&p->fsm);
+                            added_for_svc++;
+                        } else {
+                            aborted = true;
+                        }
+                        pthread_mutex_unlock(&st->hpm_lock);
+
+                        if (aborted) {
+                            IOObjectRelease(child);
+                            break;
+                        }
+
+                        if (port_idx >= 0) {
+                            poll_port_telemetry(st, port_idx);
+                            log_msg("Attached Dell dock HPM: Route=0x%llx Addr=%llu PID=0x%04x initial reg 0x75=0x%08x (%s)",
+                                    (unsigned long long)route, (unsigned long long)addr, pid, cur_ado,
+                                    poll_btn ? "button+telemetry" : "telemetry-only");
+                        }
                     }
                 }
-                if (aprop) CFRelease(aprop);
                 IOObjectRelease(child);
             }
             IOObjectRelease(children);
         }
 
-        if (added_for_svc == 0) {
-            IOServiceClose(conn);
-        }
         IOObjectRelease(svc);
+
+        if (aborted) {
+            break;
+        }
+        if (added_for_svc == 0) {
+            pthread_mutex_lock(&st->hpm_lock);
+            if (st->hpm_generation == gen) {
+                remove_last_hpm_conn_locked(st, conn_idx);
+            }
+            pthread_mutex_unlock(&st->hpm_lock);
+        }
     }
     IOObjectRelease(it);
-    return count;
+
+    int total = 0;
+    pthread_mutex_lock(&st->hpm_lock);
+    total = st->port_count;
+    if (total > 0) {
+        bool any_btn = false;
+        for (int i = 0; i < total; i++) {
+            if (st->ports[i].poll_button) any_btn = true;
+        }
+        if (!any_btn) {
+            st->ports[0].poll_button = true;
+        }
+        wd_power_gate_on_attached(&st->power_gate);
+    }
+    pthread_mutex_unlock(&st->hpm_lock);
+    return total;
 }
 
-static void dispatch_gesture(DaemonState *st, DockPort *p, WdGestureResult g, bool test_mode) {
+static void dispatch_gesture(DaemonState *st, uint64_t expected_gen, int port_idx,
+                             WdGestureResult g, bool test_mode) {
     if (g.type == WD_GESTURE_NONE) return;
 
     const char *gesture_name = "short";
@@ -925,7 +1424,7 @@ static void dispatch_gesture(DaemonState *st, DockPort *p, WdGestureResult g, bo
     const char *cmd = NULL;
 
     if (g.type == WD_GESTURE_SHORT) {
-        bool awake = displays_are_awake(true);
+        bool awake = displays_are_awake_accurate(true);
         if (awake) {
             gesture_name = "short_awake";
             act = st->cfg.short_press_awake;
@@ -964,7 +1463,11 @@ static void dispatch_gesture(DaemonState *st, DockPort *p, WdGestureResult g, bo
 
     if (!test_mode && st->cfg.enabled && act != WD_ACTION_NONE && act != WD_ACTION_TEST_ONLY) {
         execute_action(st, act, shortcut, cmd);
-        wd_fsm_mark_action_fired(&p->fsm, now_ms());
+        pthread_mutex_lock(&st->hpm_lock);
+        if (st->hpm_generation == expected_gen && port_idx >= 0 && port_idx < st->port_count) {
+            wd_fsm_mark_action_fired(&st->ports[port_idx].fsm, now_ms());
+        }
+        pthread_mutex_unlock(&st->hpm_lock);
     }
 }
 
@@ -1055,12 +1558,20 @@ int main(int argc, char **argv) {
         }
     }
 
+    pthread_mutex_init(&st.hpm_lock, NULL);
+    pthread_mutex_init(&st.io_ready_lock, NULL);
+    pthread_cond_init(&st.io_ready_cond, NULL);
+
+    resolve_iopm_caps();
+    (void)init_wake_pipe();
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
     st.start_ms = now_ms();
+    wd_power_gate_init(&st.power_gate, st.start_ms);
     reload_config_if_needed(&st, true);
 
     if (!wd_ipc_init(&st.ipc, socket_path)) {
@@ -1069,19 +1580,43 @@ int main(int argc, char **argv) {
     } else {
         log_msg("IPC socket ready at %s", socket_path);
     }
+    wd_ipc_set_wake_fd(&st.ipc, g_wake_pipe[0]);
 
     log_msg("wd19tb-powerbutton v2 starting (pid=%d, uid=%u, config=%s)",
             getpid(), (unsigned)getuid(), st.has_cli_override ? "<cli-override>" : st.config_path);
 
+    start_iokit_thread(&st);
+
+    int exit_code = 0;
     bool warned_perm = false;
     bool waiting_logged = false;
     int64_t last_telem_ms = 0;
     int64_t last_cfg_check_ms = 0;
-    int64_t last_reconnect_ms = 0;
 
     while (g_running) {
         int64_t t = now_ms();
         reap_async_children(&st);
+
+        /* Flush asynchronous disconnect events posted by the IOKit notification thread */
+        bool pending_disc = false;
+        char disc_reason[96] = {0};
+        pthread_mutex_lock(&st.hpm_lock);
+        if (st.disconnect_notify_pending) {
+            pending_disc = true;
+            st.disconnect_notify_pending = false;
+            strncpy(disc_reason, st.disconnect_reason, sizeof(disc_reason) - 1);
+            st.disconnect_reason[0] = '\0';
+        }
+        pthread_mutex_unlock(&st.hpm_lock);
+
+        if (pending_disc) {
+            waiting_logged = false;
+            record_event(&st, "dock", disc_reason[0] ? disc_reason : "Dell WD19TB dock disconnected", 0);
+            char evmsg[256];
+            snprintf(evmsg, sizeof(evmsg), "{\"type\":\"dock\",\"event\":\"disconnected\",\"ts\":%.3f}", wall_ts());
+            wd_ipc_broadcast(&st.ipc, evmsg);
+            broadcast_snapshot(&st);
+        }
 
         if (g_reload_flag) {
             g_reload_flag = 0;
@@ -1091,18 +1626,28 @@ int main(int argc, char **argv) {
             reload_config_if_needed(&st, false);
         }
 
-        if (st.port_count == 0) {
-            if (t - last_reconnect_ms >= RECONNECT_INTERVAL_MS || last_reconnect_ms == 0) {
-                last_reconnect_ms = t;
+        bool video_cap = iopm_has_video_capability(NULL);
+        int cur_ports = 0;
+        bool do_scan = false;
+        pthread_mutex_lock(&st.hpm_lock);
+        cur_ports = st.port_count;
+        if (cur_ports == 0) {
+            do_scan = wd_power_gate_should_scan(&st.power_gate, t, video_cap);
+        }
+        pthread_mutex_unlock(&st.hpm_lock);
+
+        if (cur_ports == 0) {
+            if (do_scan) {
                 bool perm_err = false;
-                st.port_count = discover_dock_ports(st.ports, MAX_PORTS, &perm_err);
-                if (st.port_count == 0) {
+                int found = discover_dock_ports(&st, &perm_err);
+                if (found == 0) {
                     if (perm_err && !warned_perm) {
                         log_msg("ERROR: Cannot open AppleHPMUserClient (requires root / sudo).");
                         warned_perm = true;
                         if (st.cli_test_mode) {
-                            wd_ipc_close(&st.ipc);
-                            return 1;
+                            exit_code = 1;
+                            g_running = 0;
+                            break;
                         }
                     } else if (!perm_err && !waiting_logged) {
                         log_msg("Waiting for Dell WD19TB Thunderbolt dock...");
@@ -1119,89 +1664,186 @@ int main(int argc, char **argv) {
                     broadcast_snapshot(&st);
                 }
             }
-            wd_ipc_poll(&st.ipc, 100, on_ipc_cmd, on_ipc_connect, on_ipc_disconnect, &st);
+            wd_ipc_poll(&st.ipc, IDLE_POLL_INTERVAL_MS, on_ipc_cmd, on_ipc_connect, on_ipc_disconnect, &st);
             continue;
         }
 
-        bool need_reconnect = false;
+        bool need_disconnect = false;
+        bool disconnected_by_iokit = false;
         bool test_mode = st.cli_test_mode || wd_ipc_any_test_mode(&st.ipc);
 
-        for (int i = 0; i < st.port_count; i++) {
-            DockPort *p = &st.ports[i];
+        for (int i = 0; i < MAX_PORTS; i++) {
+            uint64_t gen = 0;
+            int conn_idx = -1;
+            uint64_t chip_addr = 0;
+            uint64_t route = 0;
+            bool should_poll = false;
+
+            pthread_mutex_lock(&st.hpm_lock);
+            if (!g_running || st.power_gate.sleeping) {
+                disconnected_by_iokit = true;
+                pthread_mutex_unlock(&st.hpm_lock);
+                break;
+            }
+            if (i >= st.port_count) {
+                pthread_mutex_unlock(&st.hpm_lock);
+                break;
+            }
+            should_poll = st.ports[i].poll_button;
+            if (should_poll) {
+                gen = st.hpm_generation;
+                conn_idx = st.ports[i].conn_idx;
+                chip_addr = st.ports[i].chip_addr;
+                route = st.ports[i].route_string;
+            }
+            pthread_mutex_unlock(&st.hpm_lock);
+
+            if (!should_poll) continue;
+
             uint8_t buf[64] = {0};
             uint64_t rlen = 0;
-            kern_return_t kr = iecs_read(p->conn, p->chip_addr, REG_TX_ALERT, buf, sizeof(buf), &rlen);
-            if (kr != KERN_SUCCESS || rlen < 4) {
-                log_msg("Dock read failed (Route=0x%llx Addr=%llu kr=0x%x rlen=%llu) — will reconnect",
-                        p->route_string, p->chip_addr, kr, rlen);
-                need_reconnect = true;
+            kern_return_t kr = iecs_read_conn_safe(&st, gen, conn_idx, chip_addr,
+                                                   REG_TX_ALERT, buf, sizeof(buf), &rlen);
+            if (kr == kIOReturnNotOpen) {
+                disconnected_by_iokit = true;
                 break;
             }
 
-            uint32_t ado = 0;
-            memcpy(&ado, buf, 4);
+            uint32_t raw_ado = 0;
+            if (kr == KERN_SUCCESS && rlen >= 4) {
+                memcpy(&raw_ado, buf, 4);
+            }
 
-            if (ado != p->prev_ado) {
-                log_msg("Reg 0x75 changed (Route=0x%llx Addr=%llu): 0x%08x -> 0x%08x",
-                        p->route_string, p->chip_addr, p->prev_ado, ado);
+            int streak = 0;
+            uint64_t noise_cnt = 0;
+            uint32_t prev_ado = 0;
+            bool emit_down = false;
+            bool emit_up = false;
+            int64_t held = 0;
+            WdGestureResult g_res = { WD_GESTURE_NONE, 0 };
+            WdReadClass rcls = WD_READ_FATAL_DISCONNECT;
 
-                if (ado == ADO_POWER_BTN_PRESS) {
-                    wd_fsm_on_down(&p->fsm, &st.cfg, t);
-                    record_event(&st, "button_down", "Power button pressed", 0);
-                    char bmsg[256];
-                    snprintf(bmsg, sizeof(bmsg),
-                             "{\"type\":\"button\",\"event\":\"down\",\"reg75\":\"0x%08x\",\"ts\":%.3f}",
-                             ado, wall_ts());
-                    wd_ipc_broadcast(&st.ipc, bmsg);
-                } else if (ado == ADO_POWER_BTN_RELEASE && p->fsm.pressed) {
-                    int64_t held = t - p->fsm.press_ms;
-                    if (held < 0) held = 0;
-                    record_event(&st, "button_up", "Power button released", held);
-                    char bmsg[256];
-                    snprintf(bmsg, sizeof(bmsg),
-                             "{\"type\":\"button\",\"event\":\"up\",\"held_ms\":%lld,\"reg75\":\"0x%08x\",\"ts\":%.3f}",
-                             (long long)held, ado, wall_ts());
-                    wd_ipc_broadcast(&st.ipc, bmsg);
+            pthread_mutex_lock(&st.hpm_lock);
+            if (st.hpm_generation != gen || i >= st.port_count) {
+                disconnected_by_iokit = true;
+                pthread_mutex_unlock(&st.hpm_lock);
+                break;
+            }
+            DockPort *p = &st.ports[i];
+            rcls = wd_hpm_classify_read((int)kr, rlen, raw_ado, &p->short_read_streak);
+            streak = p->short_read_streak;
+            prev_ado = p->prev_ado;
 
-                    WdGestureResult g = wd_fsm_on_up(&p->fsm, &st.cfg, t, test_mode);
-                    dispatch_gesture(&st, p, g, test_mode);
+            if (rcls == WD_READ_VALID_ADO) {
+                if (raw_ado != p->prev_ado) {
+                    if (raw_ado == ADO_POWER_BTN_PRESS) {
+                        wd_fsm_on_down(&p->fsm, &st.cfg, t);
+                        emit_down = true;
+                    } else if (raw_ado == ADO_POWER_BTN_RELEASE && p->fsm.pressed) {
+                        held = t - p->fsm.press_ms;
+                        if (held < 0) held = 0;
+                        g_res = wd_fsm_on_up(&p->fsm, &st.cfg, t, test_mode);
+                        emit_up = true;
+                    }
+                    p->prev_ado = raw_ado;
+                } else {
+                    g_res = wd_fsm_tick(&p->fsm, &st.cfg, t, test_mode);
                 }
-                p->prev_ado = ado;
-            } else {
-                WdGestureResult g = wd_fsm_tick(&p->fsm, &st.cfg, t, test_mode);
-                dispatch_gesture(&st, p, g, test_mode);
+            } else if (rcls == WD_READ_NOISE) {
+                p->noise_count++;
+                noise_cnt = p->noise_count;
+                g_res = wd_fsm_tick(&p->fsm, &st.cfg, t, test_mode);
+            } else if (rcls == WD_READ_TRANSIENT_SHORT) {
+                g_res = wd_fsm_tick(&p->fsm, &st.cfg, t, test_mode);
+            }
+            pthread_mutex_unlock(&st.hpm_lock);
+
+            if (rcls == WD_READ_FATAL_DISCONNECT) {
+                log_msg("Dock read failed (Route=0x%llx Addr=%llu kr=0x%x rlen=%llu) — closing HPM",
+                        (unsigned long long)route, (unsigned long long)chip_addr, kr, (unsigned long long)rlen);
+                need_disconnect = true;
+                break;
+            }
+            if (rcls == WD_READ_TRANSIENT_SHORT && streak == 1) {
+                log_msg("Transient short HPM read (Route=0x%llx Addr=%llu rlen=%llu) — ignoring",
+                        (unsigned long long)route, (unsigned long long)chip_addr, (unsigned long long)rlen);
+            }
+            if (rcls == WD_READ_NOISE && (noise_cnt == 1 || (noise_cnt % 100) == 0)) {
+                log_msg("Ignored non-ADO reg 0x75 sample (Route=0x%llx Addr=%llu val=0x%08x total=%llu)",
+                        (unsigned long long)route, (unsigned long long)chip_addr, raw_ado,
+                        (unsigned long long)noise_cnt);
+            }
+            if (emit_down) {
+                log_msg("Reg 0x75 changed (Route=0x%llx Addr=%llu): 0x%08x -> 0x%08x",
+                        (unsigned long long)route, (unsigned long long)chip_addr, prev_ado, raw_ado);
+                record_event(&st, "button_down", "Power button pressed", 0);
+                char bmsg[256];
+                snprintf(bmsg, sizeof(bmsg),
+                         "{\"type\":\"button\",\"event\":\"down\",\"reg75\":\"0x%08x\",\"ts\":%.3f}",
+                         raw_ado, wall_ts());
+                wd_ipc_broadcast(&st.ipc, bmsg);
+            } else if (emit_up) {
+                log_msg("Reg 0x75 changed (Route=0x%llx Addr=%llu): 0x%08x -> 0x%08x",
+                        (unsigned long long)route, (unsigned long long)chip_addr, prev_ado, raw_ado);
+                record_event(&st, "button_up", "Power button released", held);
+                char bmsg[256];
+                snprintf(bmsg, sizeof(bmsg),
+                         "{\"type\":\"button\",\"event\":\"up\",\"held_ms\":%lld,\"reg75\":\"0x%08x\",\"ts\":%.3f}",
+                         (long long)held, raw_ado, wall_ts());
+                wd_ipc_broadcast(&st.ipc, bmsg);
+            }
+            if (g_res.type != WD_GESTURE_NONE) {
+                dispatch_gesture(&st, gen, i, g_res, test_mode);
             }
         }
 
-        if (need_reconnect) {
-            close_ports(st.ports, &st.port_count);
-            last_reconnect_ms = t;
+        if (disconnected_by_iokit) {
+            continue;
+        }
+
+        if (need_disconnect) {
+            pthread_mutex_lock(&st.hpm_lock);
+            close_all_hpm_locked(&st);
+            wd_power_gate_on_unexpected_disconnect(&st.power_gate, t);
+            pthread_mutex_unlock(&st.hpm_lock);
+
+            waiting_logged = false;
             record_event(&st, "dock", "Dell WD19TB dock disconnected", 0);
             char evmsg[256];
             snprintf(evmsg, sizeof(evmsg), "{\"type\":\"dock\",\"event\":\"disconnected\",\"ts\":%.3f}", wall_ts());
             wd_ipc_broadcast(&st.ipc, evmsg);
             broadcast_snapshot(&st);
-            wd_ipc_poll(&st.ipc, 100, on_ipc_cmd, on_ipc_connect, on_ipc_disconnect, &st);
+            wd_ipc_poll(&st.ipc, IDLE_POLL_INTERVAL_MS, on_ipc_cmd, on_ipc_connect, on_ipc_disconnect, &st);
             continue;
         }
 
         if (t - last_telem_ms >= TELEMETRY_INTERVAL_MS && wd_ipc_client_count(&st.ipc) > 0) {
             last_telem_ms = t;
-            for (int i = 0; i < st.port_count; i++) {
-                poll_port_telemetry(&st.ports[i]);
-            }
+            poll_all_ports_telemetry(&st);
             broadcast_snapshot(&st);
         }
 
         wd_ipc_poll(&st.ipc, POLL_INTERVAL_MS, on_ipc_cmd, on_ipc_connect, on_ipc_disconnect, &st);
     }
 
+    g_running = 0;
     set_caffeine(&st, false);
-    close_ports(st.ports, &st.port_count);
-    wd_ipc_close(&st.ipc);
-    if (g_read_buf) {
-        vm_deallocate(mach_task_self(), g_read_buf, 64);
+    stop_iokit_thread(&st);
+
+    pthread_mutex_lock(&st.hpm_lock);
+    close_all_hpm_locked(&st);
+    if (st.read_buf) {
+        vm_deallocate(mach_task_self(), st.read_buf, st.read_buf_size);
+        st.read_buf = 0;
+        st.read_buf_size = 0;
     }
+    pthread_mutex_unlock(&st.hpm_lock);
+
+    wd_ipc_close(&st.ipc);
+    close_wake_pipe();
+    pthread_cond_destroy(&st.io_ready_cond);
+    pthread_mutex_destroy(&st.io_ready_lock);
+    pthread_mutex_destroy(&st.hpm_lock);
     log_msg("wd19tb-powerbutton v2 stopped.");
-    return 0;
+    return exit_code;
 }

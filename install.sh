@@ -17,11 +17,9 @@ CFG_FILE="${CFG_DIR}/config.json"
 APP_SRC="${DIR}/build/WD19TB Control Center.app"
 APP_DST="/Applications/WD19TB Control Center.app"
 
-# Build daemon if not already compiled
-if [[ ! -x "$DIR/daemon/wd19tb-powerbutton" ]]; then
-  echo "==> Compiling v2 daemon..."
-  make -C "$DIR" daemon
-fi
+# Build daemon (Make is incremental and recompiles whenever sources change)
+echo "==> Building v2 daemon..."
+make -C "$DIR" daemon
 
 # Build app bundle if not already compiled (run as invoking user so SwiftPM caches stay user-owned)
 if [[ ! -d "$APP_SRC" ]]; then
@@ -120,6 +118,7 @@ chown root:wheel "$PLIST"
 chmod 644 "$PLIST"
 
 launchctl bootout system "$PLIST" 2>/dev/null || true
+launchctl enable system/com.local.wd19tb-powerbutton 2>/dev/null || true
 launchctl bootstrap system "$PLIST"
 
 # 4. Install WD19TB Control Center.app into /Applications

@@ -1,4 +1,5 @@
 #include "wd19tb_config.h"
+#include "wd19tb_hpm_policy.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -133,10 +134,136 @@ static void test_fsm_double_press(void) {
     printf("PASS: test_fsm_double_press\n");
 }
 
+static void test_hpm_route_and_port_selection(void) {
+    /* Internal Mac ACE3 controllers have Route String == 0 or absent and MUST be skipped */
+    assert(wd_hpm_is_valid_dock_route(false, 0) == false);
+    assert(wd_hpm_is_valid_dock_route(false, 1) == false);
+    assert(wd_hpm_is_valid_dock_route(true, 0) == false);
+    assert(wd_hpm_is_valid_dock_route(true, 1) == true);
+    assert(wd_hpm_is_valid_dock_route(true, 0x101) == true);
+
+    /* Host port (Addr=1) or ADO-bearing port polls button; rear port (Addr=0, reg75=0) is telemetry-only */
+    assert(wd_hpm_port_should_poll_button(0, 0x00000000u) == false);
+    assert(wd_hpm_port_should_poll_button(1, WD_ADO_POWER_BTN_RELEASE) == true);
+    assert(wd_hpm_port_should_poll_button(1, 0x00000000u) == true);
+    assert(wd_hpm_port_should_poll_button(0, WD_ADO_POWER_BTN_RELEASE) == true);
+    assert(wd_hpm_port_should_poll_button(0, WD_ADO_POWER_BTN_PRESS) == true);
+    printf("PASS: test_hpm_route_and_port_selection\n");
+}
+
+static void test_hpm_read_noise_and_short_streak(void) {
+    int streak = 0;
+
+    /* Valid press & release ADO values */
+    assert(wd_hpm_classify_read(0, 4, WD_ADO_POWER_BTN_PRESS, &streak) == WD_READ_VALID_ADO);
+    assert(streak == 0);
+    assert(wd_hpm_classify_read(0, 4, WD_ADO_POWER_BTN_RELEASE, &streak) == WD_READ_VALID_ADO);
+    assert(streak == 0);
+
+    /* Real bit-corrupted bus samples observed in daemon logs must be classified as noise */
+    const uint32_t noise_samples[] = {
+        0xfffff0c3u, 0xfffcc430u, 0xfff7bfffu, 0xffffc071u,
+        0xc0083ffcu, 0x80000000u, 0xfdefbfffu, 0x00000003u, 0x00000000u
+    };
+    for (size_t i = 0; i < sizeof(noise_samples) / sizeof(noise_samples[0]); i++) {
+        assert(wd_hpm_classify_read(0, 4, noise_samples[i], &streak) == WD_READ_NOISE);
+        assert(streak == 0);
+    }
+
+    /* Up to WD_MAX_SHORT_READ_STREAK (3) transient short reads are tolerated; good read resets streak */
+    assert(wd_hpm_classify_read(0, 0, 0, &streak) == WD_READ_TRANSIENT_SHORT);
+    assert(streak == 1);
+    assert(wd_hpm_classify_read(0, 1, 0, &streak) == WD_READ_TRANSIENT_SHORT);
+    assert(streak == 2);
+    assert(wd_hpm_classify_read(0, 4, WD_ADO_POWER_BTN_RELEASE, &streak) == WD_READ_VALID_ADO);
+    assert(streak == 0);
+
+    /* Exceeding max short-read streak triggers fatal disconnect */
+    assert(wd_hpm_classify_read(0, 0, 0, &streak) == WD_READ_TRANSIENT_SHORT);
+    assert(wd_hpm_classify_read(0, 1, 0, &streak) == WD_READ_TRANSIENT_SHORT);
+    assert(wd_hpm_classify_read(0, 2, 0, &streak) == WD_READ_TRANSIENT_SHORT);
+    assert(wd_hpm_classify_read(0, 0, 0, &streak) == WD_READ_FATAL_DISCONNECT);
+
+    /* Non-zero IOKit kern_return_t (e.g. 0xe0074100) triggers immediate fatal disconnect */
+    streak = 0;
+    assert(wd_hpm_classify_read((int)0xe0074100u, 0, 0, &streak) == WD_READ_FATAL_DISCONNECT);
+    assert(streak == 0);
+    printf("PASS: test_hpm_read_noise_and_short_streak\n");
+}
+
+static void test_power_gate_sleep_darkwake_fullwake(void) {
+    WdPowerGate g;
+    wd_power_gate_init(&g, 1000);
+
+    /* Startup allows bounded discovery (4 attempts spaced 2000ms apart), then stops polling */
+    assert(wd_power_gate_should_scan(&g, 1000, true) == true);
+    assert(wd_power_gate_should_scan(&g, 2999, true) == false);
+    assert(wd_power_gate_should_scan(&g, 3000, true) == true);
+    assert(wd_power_gate_should_scan(&g, 5000, true) == true);
+    assert(wd_power_gate_should_scan(&g, 7000, true) == true);
+    assert(wd_power_gate_should_scan(&g, 9000, true) == false);
+
+    /* While awake and attached, display sleep (video_cap == false without SystemWillSleep) keeps HPM usable */
+    wd_power_gate_on_attached(&g);
+    assert(wd_power_gate_can_use_hpm(&g, 10000, false) == true);
+
+    /* SystemWillSleep immediately blocks all HPM usage and ignores match events while asleep */
+    wd_power_gate_on_will_sleep(&g);
+    assert(wd_power_gate_can_use_hpm(&g, 20000, true) == false);
+    assert(wd_power_gate_should_scan(&g, 20000, true) == false);
+    wd_power_gate_on_hpm_matched(&g, 21000);
+    assert(wd_power_gate_should_scan(&g, 25000, true) == false);
+
+    /* DarkWake (SystemHasPoweredOn with video_cap == false): MUST stay closed even after 5s settle + match */
+    wd_power_gate_on_has_powered_on(&g, 50000, true);
+    assert(wd_power_gate_can_use_hpm(&g, 52000, false) == false);
+    assert(wd_power_gate_can_use_hpm(&g, 56000, false) == false);
+    wd_power_gate_on_hpm_matched(&g, 56500);
+    assert(wd_power_gate_should_scan(&g, 60000, false) == false);
+
+    /* DarkWake returns to sleep, then real Full Wake (video_cap == true) respects 5s Thunderbolt settle */
+    wd_power_gate_on_will_sleep(&g);
+    wd_power_gate_on_has_powered_on(&g, 100000, true);
+    assert(wd_power_gate_can_use_hpm(&g, 100500, true) == false);
+    assert(wd_power_gate_can_use_hpm(&g, 104999, true) == false);
+    assert(wd_power_gate_should_scan(&g, 104999, true) == false);
+    assert(wd_power_gate_should_scan(&g, 105000, true) == true);
+    wd_power_gate_on_attached(&g);
+
+    /* DarkWake promoted directly to Full Wake (video_cap flips true after settle) triggers attach */
+    wd_power_gate_on_will_sleep(&g);
+    wd_power_gate_on_has_powered_on(&g, 200000, true);
+    assert(wd_power_gate_should_scan(&g, 220000, false) == false);
+    assert(wd_power_gate_should_scan(&g, 230000, true) == true);
+
+    /* SystemWillNotSleep recovers after 500ms */
+    wd_power_gate_on_will_sleep(&g);
+    wd_power_gate_on_will_not_sleep(&g, 300000);
+    assert(wd_power_gate_should_scan(&g, 300499, true) == false);
+    assert(wd_power_gate_should_scan(&g, 300500, true) == true);
+
+    /* Hot-plug kIOFirstMatchNotification debounces 1500ms */
+    wd_power_gate_on_attached(&g);
+    wd_power_gate_on_hpm_matched(&g, 400000);
+    assert(wd_power_gate_should_scan(&g, 401499, true) == false);
+    assert(wd_power_gate_should_scan(&g, 401500, true) == true);
+
+    /* Unexpected disconnect schedules bounded recovery after 2000ms */
+    wd_power_gate_on_attached(&g);
+    wd_power_gate_on_unexpected_disconnect(&g, 500000);
+    assert(wd_power_gate_should_scan(&g, 501999, true) == false);
+    assert(wd_power_gate_should_scan(&g, 502000, true) == true);
+
+    printf("PASS: test_power_gate_sleep_darkwake_fullwake\n");
+}
+
 int main(void) {
     test_config_parsing();
     test_fsm_instant_short_and_long();
     test_fsm_double_press();
+    test_hpm_route_and_port_selection();
+    test_hpm_read_noise_and_short_streak();
+    test_power_gate_sleep_darkwake_fullwake();
     printf("ALL DAEMON C TESTS PASSED\n");
     return 0;
 }

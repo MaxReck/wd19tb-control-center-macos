@@ -15,13 +15,16 @@ static void set_nonblock(int fd) {
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+#ifdef SO_NOSIGPIPE
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 }
 
 bool wd_ipc_init(WdIpcServer *srv, const char *socket_path) {
     memset(srv, 0, sizeof(*srv));
     srv->listen_fd = -1;
+    srv->wake_fd = -1;
     for (int i = 0; i < WD_IPC_MAX_CLIENTS; i++) {
         srv->clients[i].fd = -1;
     }
@@ -58,6 +61,11 @@ bool wd_ipc_init(WdIpcServer *srv, const char *socket_path) {
 
     srv->listen_fd = fd;
     return true;
+}
+
+void wd_ipc_set_wake_fd(WdIpcServer *srv, int wake_fd) {
+    if (!srv) return;
+    srv->wake_fd = wake_fd;
 }
 
 static void drop_client(WdIpcServer *srv, int idx) {
@@ -132,20 +140,30 @@ void wd_ipc_poll(WdIpcServer *srv, int timeout_ms, WdIpcCmdCallback on_cmd,
                  void (*on_connect)(WdIpcServer *srv, int client_idx, void *ctx),
                  void (*on_disconnect)(WdIpcServer *srv, void *ctx),
                  void *ctx) {
-    if (srv->listen_fd < 0) {
+    if (srv->listen_fd < 0 && srv->wake_fd < 0) {
         if (timeout_ms > 0) usleep((useconds_t)timeout_ms * 1000u);
         return;
     }
 
-    struct pollfd pfds[1 + WD_IPC_MAX_CLIENTS];
-    int slot_map[1 + WD_IPC_MAX_CLIENTS];
+    struct pollfd pfds[2 + WD_IPC_MAX_CLIENTS];
+    int slot_map[2 + WD_IPC_MAX_CLIENTS];
     int nfds = 0;
 
-    pfds[nfds].fd = srv->listen_fd;
-    pfds[nfds].events = POLLIN;
-    pfds[nfds].revents = 0;
-    slot_map[nfds] = -1;
-    nfds++;
+    if (srv->wake_fd >= 0) {
+        pfds[nfds].fd = srv->wake_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        slot_map[nfds] = -2;
+        nfds++;
+    }
+
+    if (srv->listen_fd >= 0) {
+        pfds[nfds].fd = srv->listen_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        slot_map[nfds] = -1;
+        nfds++;
+    }
 
     for (int i = 0; i < WD_IPC_MAX_CLIENTS; i++) {
         if (srv->clients[i].fd >= 0) {
@@ -160,33 +178,47 @@ void wd_ipc_poll(WdIpcServer *srv, int timeout_ms, WdIpcCmdCallback on_cmd,
     int ready = poll(pfds, (nfds_t)nfds, timeout_ms);
     if (ready <= 0) return;
 
-    /* Accept new connections */
-    if (pfds[0].revents & POLLIN) {
-        while (1) {
-            int cfd = accept(srv->listen_fd, NULL, NULL);
-            if (cfd < 0) break;
-            set_nonblock(cfd);
-            int slot = -1;
-            for (int i = 0; i < WD_IPC_MAX_CLIENTS; i++) {
-                if (srv->clients[i].fd < 0) {
-                    slot = i;
-                    break;
+    for (int p = 0; p < nfds; p++) {
+        int idx = slot_map[p];
+
+        /* Drain self-pipe wakeup notifications */
+        if (idx == -2) {
+            if (pfds[p].revents & POLLIN) {
+                char drain[64];
+                while (read(srv->wake_fd, drain, sizeof(drain)) > 0) {
                 }
             }
-            if (slot < 0) {
-                close(cfd);
-            } else {
-                srv->clients[slot].fd = cfd;
-                srv->clients[slot].wants_test_mode = false;
-                srv->clients[slot].rx_len = 0;
-                if (on_connect) on_connect(srv, slot, ctx);
-            }
+            continue;
         }
-    }
 
-    /* Handle client messages & disconnects */
-    for (int p = 1; p < nfds; p++) {
-        int idx = slot_map[p];
+        /* Accept new connections */
+        if (idx == -1) {
+            if (pfds[p].revents & POLLIN) {
+                while (1) {
+                    int cfd = accept(srv->listen_fd, NULL, NULL);
+                    if (cfd < 0) break;
+                    set_nonblock(cfd);
+                    int slot = -1;
+                    for (int i = 0; i < WD_IPC_MAX_CLIENTS; i++) {
+                        if (srv->clients[i].fd < 0) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                    if (slot < 0) {
+                        close(cfd);
+                    } else {
+                        srv->clients[slot].fd = cfd;
+                        srv->clients[slot].wants_test_mode = false;
+                        srv->clients[slot].rx_len = 0;
+                        if (on_connect) on_connect(srv, slot, ctx);
+                    }
+                }
+            }
+            continue;
+        }
+
+        /* Handle client messages & disconnects */
         if (idx < 0 || srv->clients[idx].fd < 0) continue;
 
         if (pfds[p].revents & (POLLERR | POLLHUP | POLLNVAL)) {
